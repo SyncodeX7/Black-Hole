@@ -1,0 +1,19 @@
+# Build output
+build/
+out/
+cmake-build-*/
+CMakeUserPresets.json
+
+# Generated artifacts
+*.spv
+*.png
+!docs/images/*.png
+screenshots/
+*.log
+
+# Editors / OS
+.idea/
+.vscode/
+.cache/
+compile_commands.json
+.DS_Store

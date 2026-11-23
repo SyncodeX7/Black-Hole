@@ -1,0 +1,383 @@
+#version 460
+
+// Event Horizon - Schwarzschild null-geodesic ray tracer.
+//
+// Units: G = c = M = 1, so the horizon is at r_s = 2 and the photon sphere at
+// r = 3. Each invocation integrates one or more null geodesics of the
+// Schwarzschild metric through the Cartesian-chart orbit equation
+//
+//   d^2 x/dlambda^2 = -(3/2) r_s h^2 x / r^5,   h^2 = |x cross v|^2,
+//
+// which is equivalent to the exact Binet equation u'' + u = (3/2) r_s u^2.
+// The accretion disk is a geometrically thin, semi-transparent Keplerian disk
+// with a Shakura-Sunyaev temperature profile, relativistic Doppler beaming,
+// and gravitational redshift. Intensity maps through a CIE-derived blackbody
+// LUT generated on the CPU.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform Scene {
+    vec4 camPos;      // xyz = observer position, w = r_s
+    vec4 camRight;    // xyz = right, w = tan(fov/2)
+    vec4 camUp;       // xyz = up, w = aspect ratio
+    vec4 camFwd;      // xyz = forward
+    vec4 diskParams;  // x = r_in, y = r_out, z = thickness (h/r), w = opacity
+    vec4 diskOptics;  // x = peak temperature, y = reference T, z = brightness, w = doppler
+    vec4 renderParams;// x = width, y = height, z = step scale, w = max steps
+    vec4 flags;       // x = disk enabled, y = stars enabled, z = escape radius, w = star gain
+} scene;
+
+layout(set = 0, binding = 1, rgba32f) uniform image2D accumImage;
+
+layout(set = 0, binding = 2, std140) readonly buffer BlackbodyLut {
+    vec4 entries[];
+} blackbodyLut;
+
+layout(push_constant) uniform Push {
+    uint sampleStart;
+    uint sampleCount;
+    uint seed;
+    uint reserved;
+} pc;
+
+const float PI = 3.14159265358979323846;
+const int LUT_SIZE = 1024;
+const float LUT_MIN = 500.0;
+const float LUT_MAX = 100000.0;
+
+// ---------------------------------------------------------------------------
+// Hashing and noise
+// ---------------------------------------------------------------------------
+
+uint hashU32(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float hash01(uint x) { return float(hashU32(x) & 0x00ffffffu) / 16777216.0; }
+
+uint hashCombine(uint a, uint b) { return hashU32(a ^ hashU32(b + 0x9e3779b9u)); }
+
+float hashVec3(vec3 p) {
+    uint h = hashU32(uint(int(p.x)) + 0x9e3779b9u);
+    h = hashU32(h ^ (uint(int(p.y)) + 0x85ebca6bu));
+    h = hashU32(h ^ (uint(int(p.z)) + 0xc2b2ae35u));
+    return hash01(h);
+}
+
+float valueNoise(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = hashVec3(i);
+    float n100 = hashVec3(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hashVec3(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hashVec3(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hashVec3(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hashVec3(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hashVec3(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hashVec3(i + vec3(1.0, 1.0, 1.0));
+    float nx00 = mix(n000, n100, f.x);
+    float nx10 = mix(n010, n110, f.x);
+    float nx01 = mix(n001, n101, f.x);
+    float nx11 = mix(n011, n111, f.x);
+    return mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z);
+}
+
+float fbm(vec3 p) {
+    float sum = 0.0;
+    float amplitude = 0.5;
+    for (int i = 0; i < 4; ++i) {
+        sum += amplitude * valueNoise(p);
+        p *= 2.03;
+        amplitude *= 0.5;
+    }
+    return sum;
+}
+
+// ---------------------------------------------------------------------------
+// Orbital mechanics helpers
+// ---------------------------------------------------------------------------
+
+float diskTemperature(float r, float rIn, float peakK) {
+    if (r <= rIn) {
+        return 0.0;
+    }
+    float x = rIn / r;
+    float shape = pow(x, 0.75) * pow(max(0.0, 1.0 - sqrt(x)), 0.25);
+    const float xPeak = 49.0 / 36.0;
+    float peakShape = pow(1.0 / xPeak, 0.75) * pow(1.0 - sqrt(1.0 / xPeak), 0.25);
+    return peakK * shape / peakShape;
+}
+
+float orbitalSpeed(float r, float rs) {
+    float f = max(1.0e-4, 1.0 - rs / r);
+    return sqrt(0.5 * rs / r) / sqrt(f);
+}
+
+vec3 blackbody(float temperature) {
+    float t = clamp(temperature, LUT_MIN, LUT_MAX);
+    float u = (log(t) - log(LUT_MIN)) / (log(LUT_MAX) - log(LUT_MIN));
+    float f = u * float(LUT_SIZE - 1);
+    int i = int(f);
+    int j = min(i + 1, LUT_SIZE - 1);
+    return mix(blackbodyLut.entries[i].rgb, blackbodyLut.entries[j].rgb, fract(f));
+}
+
+// ---------------------------------------------------------------------------
+// Procedural sky: three cube-mapped star layers plus a faint Milky Way band
+// ---------------------------------------------------------------------------
+
+vec3 cubeFaceDir(int face, vec2 uv) {
+    if (face == 0) return vec3(1.0, -uv.y, -uv.x);
+    if (face == 1) return vec3(-1.0, -uv.y, uv.x);
+    if (face == 2) return vec3(uv.x, 1.0, uv.y);
+    if (face == 3) return vec3(uv.x, -1.0, -uv.y);
+    if (face == 4) return vec3(uv.x, -uv.y, 1.0);
+    return vec3(-uv.x, -uv.y, -1.0);
+}
+
+void dirToCube(vec3 d, out int face, out vec2 uv) {
+    vec3 a = abs(d);
+    if (a.x >= a.y && a.x >= a.z) {
+        if (d.x > 0.0) {
+            face = 0;
+            uv = vec2(-d.z, -d.y) / a.x;
+        } else {
+            face = 1;
+            uv = vec2(d.z, -d.y) / a.x;
+        }
+    } else if (a.y >= a.z) {
+        if (d.y > 0.0) {
+            face = 2;
+            uv = vec2(d.x, d.z) / a.y;
+        } else {
+            face = 3;
+            uv = vec2(d.x, -d.z) / a.y;
+        }
+    } else {
+        if (d.z > 0.0) {
+            face = 4;
+            uv = vec2(d.x, -d.y) / a.z;
+        } else {
+            face = 5;
+            uv = vec2(-d.x, -d.y) / a.z;
+        }
+    }
+}
+
+vec3 starLayer(vec3 dir, int face, vec2 uv, float cells, float fluxScale, float sigmaScale,
+               uint layerSeed, float pixelAngle) {
+    vec2 grid = (uv * 0.5 + 0.5) * cells;
+    vec2 cell = floor(grid);
+    uint h = hashCombine(uint(face) ^ layerSeed,
+                         hashCombine(uint(int(cell.x) + 4096), uint(int(cell.y) + 4096)));
+    if (hash01(h ^ 0x51ed270bu) < 0.18) {
+        return vec3(0.0);
+    }
+    vec2 offset = vec2(hash01(h ^ 0x11111111u), hash01(h ^ 0x22222222u)) * 0.7 + 0.15;
+    vec2 starUv = ((cell + offset) / cells) * 2.0 - 1.0;
+    vec3 starDir = normalize(cubeFaceDir(face, starUv));
+
+    float cosAngle = clamp(dot(dir, starDir), -1.0, 1.0);
+    float angle2 = 2.0 * (1.0 - cosAngle);
+    float sigma = max(pixelAngle * sigmaScale, 0.00035);
+    float shape = exp(-angle2 / (2.0 * sigma * sigma));
+    if (shape < 1.0e-4) {
+        return vec3(0.0);
+    }
+    float temperature = mix(2800.0, 15000.0, pow(hash01(h ^ 0x33333333u), 2.0));
+    float flux = fluxScale * (0.04 + 3.0 * pow(hash01(h ^ 0x44444444u), 5.0));
+    return blackbody(temperature) * (shape * flux);
+}
+
+vec3 nebula(vec3 dir) {
+    float band = exp(-pow(dot(dir, normalize(vec3(0.28, 0.86, 0.42))) / 0.23, 2.0));
+    float large = fbm(dir * 2.4 + 13.7);
+    float fine = fbm(dir * 7.0 - 4.1);
+    vec3 tint = mix(vec3(0.07, 0.11, 0.24), vec3(0.30, 0.16, 0.26), large);
+    float dust = smoothstep(0.35, 0.75, fine);
+    tint *= 0.35 + 0.9 * fine;
+    tint *= band * (0.55 + 0.45 * large);
+    tint *= 1.0 - 0.55 * dust * band;
+    return tint * 0.16;
+}
+
+vec3 skyRadiance(vec3 dir, float pixelAngle) {
+    if (scene.flags.y < 0.5) {
+        return vec3(0.0);
+    }
+    int face;
+    vec2 uv;
+    dirToCube(dir, face, uv);
+    vec3 color = nebula(dir);
+    color += starLayer(dir, face, uv, 17.0, 3.2, 1.15, 0x1a2b3c4du, pixelAngle);
+    color += starLayer(dir, face, uv, 53.0, 1.1, 0.85, 0x5e6f7081u, pixelAngle);
+    color += starLayer(dir, face, uv, 149.0, 0.45, 0.65, 0x92a3b4c5u, pixelAngle);
+    return color * scene.flags.w;
+}
+
+// ---------------------------------------------------------------------------
+// Geodesic integration
+// ---------------------------------------------------------------------------
+
+vec3 geodesicAcceleration(vec3 p, float h2, float rs) {
+    float r2 = dot(p, p);
+    float r = sqrt(r2);
+    return p * (-1.5 * rs * h2 / (r2 * r2 * r));
+}
+
+void rk4Step(vec3 x, vec3 v, float h, float h2, float rs, out vec3 xOut, out vec3 vOut) {
+    vec3 k1x = v;
+    vec3 k1v = geodesicAcceleration(x, h2, rs);
+
+    vec3 k2x = v + k1v * (0.5 * h);
+    vec3 k2v = geodesicAcceleration(x + k1x * (0.5 * h), h2, rs);
+
+    vec3 k3x = v + k2v * (0.5 * h);
+    vec3 k3v = geodesicAcceleration(x + k2x * (0.5 * h), h2, rs);
+
+    vec3 k4x = v + k3v * h;
+    vec3 k4v = geodesicAcceleration(x + k3x * h, h2, rs);
+
+    xOut = x + (k1x + 2.0 * k2x + 2.0 * k3x + k4x) * (h / 6.0);
+    vOut = v + (k1v + 2.0 * k2v + 2.0 * k3v + k4v) * (h / 6.0);
+}
+
+vec3 traceGeodesic(vec3 origin, vec3 direction, float pixelAngle) {
+    float rs = scene.camPos.w;
+    float rIn = scene.diskParams.x;
+    float rOut = scene.diskParams.y;
+    float thickness = scene.diskParams.z;
+    float opacity = scene.diskParams.w;
+    float peakK = scene.diskOptics.x;
+    float tempRef = scene.diskOptics.y;
+    float brightness = scene.diskOptics.z;
+    float doppler = scene.diskOptics.w;
+    float maxSteps = scene.renderParams.w;
+    bool diskEnabled = scene.flags.x > 0.5;
+    float escapeRadius = scene.flags.z;
+
+    vec3 x = origin;
+    vec3 v = normalize(direction);
+    vec3 angularMomentum = cross(x, v);
+    float h2 = dot(angularMomentum, angularMomentum);
+    float horizon = rs * 1.02;
+
+    vec3 color = vec3(0.0);
+    float transmittance = 1.0;
+
+    for (int i = 0; i < int(maxSteps); ++i) {
+        float r = length(x);
+        if (r <= horizon) {
+            return color;
+        }
+        if (r > escapeRadius && dot(x, v) > 0.0) {
+            return color + transmittance * skyRadiance(normalize(v), pixelAngle);
+        }
+
+        float h = scene.renderParams.z * r;
+        if (diskEnabled && r < rOut * 1.4) {
+            // Extra resolution where the disk can be crossed multiple times.
+            h = min(h, 0.035 * r);
+            float ry = abs(x.y);
+            float thick = thickness * max(r, 0.1);
+            float guard = 4.0 * thick + 0.2 * r;
+            if (ry < guard) {
+                h = min(h, max(0.01 * r, 0.5 * ry + 0.15 * thick));
+            }
+        }
+        h = min(h, 5.0);
+
+        vec3 xNext;
+        vec3 vNext;
+        rk4Step(x, v, h, h2, rs, xNext, vNext);
+
+        if (diskEnabled && x.y * xNext.y < 0.0) {
+            float t = x.y / (x.y - xNext.y);
+            vec3 crossing = mix(x, xNext, t);
+            float rc = length(crossing);
+            if (rc > rIn && rc < rOut && rc > horizon * 1.01) {
+                vec3 velocity = normalize(mix(v, vNext, t));
+
+                // Photons propagate towards the camera; the integrator marches
+                // away from it.
+                vec3 photonDir = -velocity;
+                vec3 radial = crossing / rc;
+                float vr = dot(photonDir, radial);
+                vec3 tangential = photonDir - radial * vr;
+                float lapse = sqrt(max(1.0e-4, 1.0 - rs / rc));
+                vec3 localPhoton = normalize(radial * (vr / lapse) + tangential);
+
+                vec3 phiHat = normalize(cross(vec3(0.0, 1.0, 0.0), radial));
+                float betaMag = orbitalSpeed(rc, rs) * doppler;
+                float denominator = 1.0 - dot(phiHat * betaMag, localPhoton);
+                float gravitational = sqrt(max(0.0, 1.0 - 1.5 * rs / rc));
+                float g = gravitational / max(denominator, 0.05);
+
+                float emittedT = diskTemperature(rc, rIn, peakK);
+                float observedT = emittedT * g;
+                float flux = pow(observedT / tempRef, 4.0) * brightness;
+                vec3 emission = blackbody(observedT) * flux;
+
+                float weight = transmittance * opacity;
+                color += emission * weight;
+                transmittance *= (1.0 - opacity);
+                if (transmittance < 0.01) {
+                    return color;
+                }
+            }
+        }
+
+        x = xNext;
+        v = vNext;
+    }
+
+    return color;
+}
+
+vec3 tetradToCoordinate(vec3 localDir, vec3 position, float rs) {
+    float r = length(position);
+    vec3 radial = position / r;
+    float nr = dot(localDir, radial);
+    vec3 tangential = localDir - radial * nr;
+    float lapse = sqrt(max(0.0, 1.0 - rs / r));
+    return normalize(radial * (nr * lapse) + tangential);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(scene.renderParams.xy);
+    if (pixel.x >= size.x || pixel.y >= size.y) {
+        return;
+    }
+
+    float width = scene.renderParams.x;
+    float height = scene.renderParams.y;
+    float pixelAngle = 2.0 * scene.camRight.w / height;
+
+    vec3 sampleColor = vec3(0.0);
+    for (uint s = 0u; s < pc.sampleCount; ++s) {
+        uint sampleIndex = pc.sampleStart + s;
+        uint hx = hashCombine(pc.seed, hashCombine(uint(pixel.x), hashCombine(uint(pixel.y),
+                                                                    sampleIndex)));
+        uint hy = hashCombine(hx, 0x68bc21ebu);
+        vec2 jitter = vec2(hash01(hx), hash01(hy));
+        vec2 uv = (vec2(pixel) + jitter) / vec2(width, height);
+        vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+
+        vec3 localDir = normalize(scene.camFwd.xyz +
+                                  scene.camRight.xyz * (ndc.x * scene.camUp.w * scene.camRight.w) +
+                                  scene.camUp.xyz * (ndc.y * scene.camRight.w));
+        vec3 coordDir = tetradToCoordinate(localDir, scene.camPos.xyz, scene.camPos.w);
+        sampleColor += traceGeodesic(scene.camPos.xyz, coordDir, pixelAngle);
+    }
+
+    vec4 previous = imageLoad(accumImage, pixel);
+    vec3 base = (pc.sampleStart == 0u) ? vec3(0.0) : previous.rgb;
+    imageStore(accumImage, pixel, vec4(base + sampleColor, 1.0));
+}
